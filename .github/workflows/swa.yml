@@ -1,0 +1,529 @@
+# Shared implementation behind free.yml and standard.yml. Call one of those instead; they expose
+# only the inputs each Static Web Apps plan supports.
+name: Static Web App (shared)
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: free or standard
+        type: string
+        required: true
+      app-location:
+        type: string
+        default: /
+      api-location:
+        type: string
+        default: ''
+      output-location:
+        type: string
+        default: dist
+      production-branch:
+        type: string
+        default: main
+      environment-marker-file:
+        type: string
+        default: ''
+      skip-feature-pull-request-previews:
+        type: boolean
+        default: true
+      static-web-app-name:
+        type: string
+        default: ''
+      resource-group:
+        type: string
+        default: ''
+      preview-limit:
+        type: number
+        default: 0
+      preview-limit-policy:
+        type: string
+        default: fail
+      protected-environments:
+        type: string
+        default: ''
+      storage-account:
+        type: string
+        default: ''
+      cors-methods:
+        type: string
+        default: PUT OPTIONS
+      cors-allowed-headers:
+        type: string
+        default: content-type,x-ms-blob-type
+      cors-exposed-headers:
+        type: string
+        default: etag,x-ms-request-id
+      cors-max-age:
+        type: string
+        default: '300'
+      sync-settings:
+        type: boolean
+        default: false
+      sync-exclude-keys:
+        type: string
+        default: ''
+      production-backend-resource-id:
+        type: string
+        default: ''
+      preview-backend-resource-id:
+        type: string
+        default: ''
+      backend-region:
+        type: string
+        default: ''
+      preview-key-vault:
+        type: string
+        default: ''
+      preview-key-vault-settings:
+        type: string
+        default: ''
+    secrets:
+      static-web-apps-token:
+        required: true
+      azure-client-id:
+        required: false
+      azure-tenant-id:
+        required: false
+      azure-subscription-id:
+        required: false
+    outputs:
+      environment:
+        value: ${{ jobs.deploy.outputs.environment }}
+      environment-name:
+        value: ${{ jobs.deploy.outputs.environment-name }}
+      url:
+        value: ${{ jobs.deploy.outputs.url }}
+
+jobs:
+  deploy:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'closed' &&
+       !(inputs.skip-feature-pull-request-previews && startsWith(github.head_ref, 'feature/')))
+    runs-on: ubuntu-latest
+    name: Build and Deploy
+    # A fixed environment name gives Azure a stable OIDC subject (repo:<caller>:environment:<name>).
+    environment: >-
+      ${{ (github.event_name == 'push' && github.ref == format('refs/heads/{0}', inputs.production-branch))
+          && 'production' || 'preview' }}
+    outputs:
+      environment: ${{ steps.target.outputs.environment }}
+      environment-name: ${{ steps.envname.outputs.name }}
+      url: ${{ steps.builddeploy.outputs.static_web_app_url }}
+    steps:
+      - name: Validate inputs
+        id: config
+        env:
+          PLAN: ${{ inputs.plan }}
+          LIMIT: ${{ inputs.preview-limit }}
+          POLICY: ${{ inputs.preview-limit-policy }}
+          PRODUCTION_BACKEND: ${{ inputs.production-backend-resource-id }}
+          PREVIEW_BACKEND: ${{ inputs.preview-backend-resource-id }}
+          BACKEND_REGION: ${{ inputs.backend-region }}
+          KEY_VAULT: ${{ inputs.preview-key-vault }}
+          KEY_VAULT_SETTINGS: ${{ inputs.preview-key-vault-settings }}
+          SWA_NAME: ${{ inputs.static-web-app-name }}
+          RESOURCE_GROUP: ${{ inputs.resource-group }}
+          STORAGE_ACCOUNT: ${{ inputs.storage-account }}
+          SYNC_SETTINGS: ${{ inputs.sync-settings }}
+          AZURE_CLIENT_ID: ${{ secrets.azure-client-id }}
+          AZURE_TENANT_ID: ${{ secrets.azure-tenant-id }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.azure-subscription-id }}
+        run: |
+          set -euo pipefail
+          case "$PLAN" in
+            free) max=3 ;;
+            standard) max=10 ;;
+            *) echo "::error::plan must be 'free' or 'standard'"; exit 1 ;;
+          esac
+          if [[ "$PLAN" == free ]] && [[ -n "$PRODUCTION_BACKEND$PREVIEW_BACKEND$KEY_VAULT$KEY_VAULT_SETTINGS" ]]; then
+            echo "::error::Linked backends and Key Vault settings need the Standard plan."
+            exit 1
+          fi
+          if [[ "$POLICY" != fail ]] && [[ "$POLICY" != delete-oldest ]]; then
+            echo "::error::preview-limit-policy must be 'fail' or 'delete-oldest'"
+            exit 1
+          fi
+          limit="${LIMIT%.*}"
+          if [[ "$limit" == 0 ]]; then limit=$max; fi
+          if (( limit < 1 || limit > max )); then
+            echo "::error::preview-limit must be between 1 and $max for the $PLAN plan"
+            exit 1
+          fi
+          if [[ -n "$PRODUCTION_BACKEND$PREVIEW_BACKEND" ]] && [[ -z "$BACKEND_REGION" ]]; then
+            echo "::warning::backend-region is required when the linked backend is a Function App or App Service."
+          fi
+          if { [[ -n "$KEY_VAULT" ]] && [[ -z "$KEY_VAULT_SETTINGS" ]]; } || { [[ -z "$KEY_VAULT" ]] && [[ -n "$KEY_VAULT_SETTINGS" ]]; }; then
+            echo "::error::Set both preview-key-vault and preview-key-vault-settings, or neither."
+            exit 1
+          fi
+
+          # Azure features need the OIDC secrets plus the Static Web App's name and resource group.
+          azure_ready=false
+          if [[ -n "$AZURE_CLIENT_ID" && -n "$AZURE_TENANT_ID" && -n "$AZURE_SUBSCRIPTION_ID" ]]; then azure_ready=true; fi
+          swa_known=false
+          if [[ -n "$SWA_NAME" && -n "$RESOURCE_GROUP" ]]; then swa_known=true; fi
+          wanted=false
+          if [[ -n "$STORAGE_ACCOUNT" || "$SYNC_SETTINGS" == true || -n "$PRODUCTION_BACKEND$PREVIEW_BACKEND$KEY_VAULT" ]]; then wanted=true; fi
+          if [[ "$wanted" == true ]] && { [[ "$azure_ready" == false ]] || [[ "$swa_known" == false ]]; }; then
+            echo "::notice::Azure features are skipped: provide static-web-app-name, resource-group and the azure-client-id, azure-tenant-id and azure-subscription-id secrets."
+          fi
+          azure=false
+          if [[ "$azure_ready" == true && "$swa_known" == true ]]; then azure=true; fi
+          {
+            echo "limit=$limit"
+            echo "azure=$azure"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          lfs: false
+          # The deploy container leaves .git/config unwritable, so stored credentials can't be cleaned up.
+          persist-credentials: false
+
+      - name: Resolve environment
+        id: resolve
+        uses: jamesconsultingllc/resolve-swa-environment-action@b1ffe664d0ebee70f165584e023ba89de8cad256 # fix/review-hardening
+        with:
+          branch-mappings: ${{ format('{{"{0}":"production","*":"$sanitized"}}', inputs.production-branch) }}
+          detect-source: 'false'
+
+      - name: Choose deployment target
+        id: target
+        env:
+          PRODUCTION_BRANCH: ${{ inputs.production-branch }}
+          MARKER_FILE: ${{ inputs.environment-marker-file }}
+          SLOT: ${{ steps.resolve.outputs.target-slot }}
+        run: |
+          set -euo pipefail
+          # Only pushes to the production branch are production; a pull request is always a preview.
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/$PRODUCTION_BRANCH" ]]; then
+            environment=production
+            slot=""
+          else
+            environment=preview
+            slot="$SLOT"
+            if [[ -z "$slot" ]]; then
+              echo "::error::No preview environment name could be resolved for this branch."
+              exit 1
+            fi
+          fi
+          if [[ -n "$MARKER_FILE" ]]; then
+            mkdir -p "$(dirname "$MARKER_FILE")"
+            printf '{"environment":"%s"}\n' "$environment" > "$MARKER_FILE"
+            echo "Wrote $MARKER_FILE"
+          fi
+          {
+            echo "environment=$environment"
+            echo "slot=$slot"
+          } >> "$GITHUB_OUTPUT"
+          echo "Deploying to $environment${slot:+ ($slot)}"
+
+      - name: Azure Login with OIDC
+        if: steps.config.outputs.azure == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.azure-client-id }}
+          tenant-id: ${{ secrets.azure-tenant-id }}
+          subscription-id: ${{ secrets.azure-subscription-id }}
+
+      - name: Make room for the preview
+        if: steps.config.outputs.azure == 'true' && steps.target.outputs.environment == 'preview'
+        env:
+          SWA_NAME: ${{ inputs.static-web-app-name }}
+          RESOURCE_GROUP: ${{ inputs.resource-group }}
+          LIMIT: ${{ steps.config.outputs.limit }}
+          POLICY: ${{ inputs.preview-limit-policy }}
+          PROTECTED: ${{ inputs.protected-environments }}
+          SLOT: ${{ steps.target.outputs.slot }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          envs=$(az staticwebapp environment list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" -o json)
+          previews=$(jq -c 'def p($k): .[$k] // .properties[$k];
+            [.[] | select(.name != "default")
+                 | {name, updated: (p("lastUpdatedOn") // p("createdTimeUtc") // "")}]' <<<"$envs")
+          count=$(jq 'length' <<<"$previews")
+
+          # Redeploying an existing preview doesn't need a new slot.
+          if jq -e --arg s "$SLOT" --arg pr "$PR_NUMBER" 'any(.[]; .name == $s or ($pr != "" and .name == $pr))' <<<"$previews" >/dev/null; then
+            echo "Preview environment already exists ($count of $LIMIT in use)."
+            exit 0
+          fi
+          if (( count < LIMIT )); then
+            echo "$count of $LIMIT preview environments in use."
+            exit 0
+          fi
+
+          in_use=$(jq -r 'map(.name) | join(", ")' <<<"$previews")
+          if [[ "$POLICY" == fail ]]; then
+            echo "::error::All $LIMIT preview environments are in use ($in_use). Delete one, or set preview-limit-policy: delete-oldest."
+            exit 1
+          fi
+
+          protected_json=$(jq -Rc --arg s "$SLOT" --arg pr "$PR_NUMBER" \
+            'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) + [$s, $pr]' <<<"$PROTECTED")
+          need=$((count - LIMIT + 1))
+          mapfile -t victims < <(jq -r --argjson keep "$protected_json" --argjson n "$need" \
+            '[.[] | select(.name as $x | $keep | index($x) | not)] | sort_by(.updated) | .[:$n][] | .name' <<<"$previews")
+          if (( ${#victims[@]} < need )); then
+            echo "::error::All $LIMIT preview environments are in use ($in_use) and the rest are protected."
+            exit 1
+          fi
+          for victim in "${victims[@]}"; do
+            echo "::warning::Deleting the oldest preview environment '$victim' to make room (preview-limit-policy: delete-oldest)."
+            az staticwebapp environment delete --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" \
+              --environment-name "$victim" --yes
+          done
+
+      - name: Build And Deploy
+        id: builddeploy
+        # The v1 tag predates the deployment_environment input; this is the v1 branch head
+        # (same container image, only the declared inputs differ).
+        uses: Azure/static-web-apps-deploy@4d27395796ac319302594769cfe812bd207490b1 # v1 branch
+        env:
+          DEPLOY_ENVIRONMENT: ${{ steps.target.outputs.environment }}
+          VITE_DEPLOY_ENVIRONMENT: ${{ steps.target.outputs.environment }}
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.static-web-apps-token }}
+          repo_token: ${{ github.token }} # used for pull request comments
+          action: upload
+          app_location: ${{ inputs.app-location }}
+          api_location: ${{ inputs.api-location }}
+          output_location: ${{ inputs.output-location }}
+          deployment_environment: ${{ steps.target.outputs.slot }}
+
+      - name: Find the deployed environment
+        id: envname
+        if: steps.config.outputs.azure == 'true'
+        env:
+          SWA_NAME: ${{ inputs.static-web-app-name }}
+          RESOURCE_GROUP: ${{ inputs.resource-group }}
+          SITE_URL: ${{ steps.builddeploy.outputs.static_web_app_url }}
+          ENVIRONMENT: ${{ steps.target.outputs.environment }}
+          SLOT: ${{ steps.target.outputs.slot }}
+        run: |
+          set -euo pipefail
+          host=$(sed -E 's#^https?://([A-Za-z0-9.-]+).*#\1#' <<<"$SITE_URL")
+          envs=$(az staticwebapp environment list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" -o json)
+          default_host=$(az staticwebapp show --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" --query defaultHostname -o tsv)
+          if [[ "$ENVIRONMENT" == production ]]; then
+            name=production
+          else
+            # Match by hostname: pull request deploys may be named after the PR number instead of the slot.
+            name=$(jq -r --arg h "$host" 'def p($k): .[$k] // .properties[$k];
+              map(select(p("hostname") == $h))[0].name // empty' <<<"$envs")
+            name="${name:-$SLOT}"
+          fi
+          keep=$(jq -r 'def p($k): .[$k] // .properties[$k]; map(p("hostname") // empty | "https://" + .) | join(",")' <<<"$envs")
+          {
+            echo "name=$name"
+            echo "origin=https://$host"
+            echo "keep=$keep"
+            echo "pattern=https://${default_host%%.*}-*"
+          } >> "$GITHUB_OUTPUT"
+          echo "Deployed environment: $name ($host)"
+
+      - name: Copy production settings into the preview
+        if: steps.config.outputs.azure == 'true' && steps.target.outputs.environment == 'preview' && inputs.sync-settings
+        uses: jamesconsultingllc/sync-swa-settings-action@b407013c81a9d176f5e5883dd508c07de7b575e7 # fix/review-hardening
+        with:
+          swa-name: ${{ inputs.static-web-app-name }}
+          resource-group: ${{ inputs.resource-group }}
+          source-environment: production
+          target-environment: ${{ steps.envname.outputs.name }}
+          overwrite: 'true'
+          exclude-keys: ${{ inputs.sync-exclude-keys }}
+
+      - name: Set preview settings from Key Vault
+        if: >-
+          steps.config.outputs.azure == 'true' && steps.target.outputs.environment == 'preview' &&
+          inputs.plan == 'standard' && inputs.preview-key-vault != ''
+        env:
+          SWA_NAME: ${{ inputs.static-web-app-name }}
+          RESOURCE_GROUP: ${{ inputs.resource-group }}
+          ENV_NAME: ${{ steps.envname.outputs.name }}
+          KEY_VAULT: ${{ inputs.preview-key-vault }}
+          MAPPINGS: ${{ inputs.preview-key-vault-settings }}
+        run: |
+          set -euo pipefail
+          pairs=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            if [[ ! "$line" =~ ^([A-Za-z0-9_.]+)=([A-Za-z0-9-]+)$ ]]; then
+              echo "::error::Invalid preview-key-vault-settings line '$line'. Use SETTING_NAME=secret-name."
+              exit 1
+            fi
+            setting="${BASH_REMATCH[1]}"
+            secret="${BASH_REMATCH[2]}"
+            value=$(az keyvault secret show --vault-name "$KEY_VAULT" --name "$secret" --query value -o tsv)
+            while IFS= read -r part; do [[ -n "$part" ]] && echo "::add-mask::$part"; done <<<"$value"
+            pairs+=("$setting=$value")
+            echo "  $setting <- $KEY_VAULT/$secret"
+          done <<<"$MAPPINGS"
+          if [[ ${#pairs[@]} -gt 0 ]]; then
+            az staticwebapp appsettings set --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" \
+              --environment-name "$ENV_NAME" --setting-names "${pairs[@]}" > /dev/null
+            echo "Set ${#pairs[@]} preview settings from Key Vault."
+          fi
+
+      - name: Link the API backend
+        if: >-
+          steps.config.outputs.azure == 'true' && inputs.plan == 'standard' &&
+          ((steps.target.outputs.environment == 'production' && inputs.production-backend-resource-id != '') ||
+           (steps.target.outputs.environment == 'preview' && inputs.preview-backend-resource-id != ''))
+        env:
+          SWA_NAME: ${{ inputs.static-web-app-name }}
+          RESOURCE_GROUP: ${{ inputs.resource-group }}
+          ENVIRONMENT: ${{ steps.target.outputs.environment }}
+          ENV_NAME: ${{ steps.envname.outputs.name }}
+          PRODUCTION_BACKEND: ${{ inputs.production-backend-resource-id }}
+          PREVIEW_BACKEND: ${{ inputs.preview-backend-resource-id }}
+          BACKEND_REGION: ${{ inputs.backend-region }}
+        run: |
+          set -euo pipefail
+          if [[ "$ENVIRONMENT" == production ]]; then
+            backend="$PRODUCTION_BACKEND"
+            env_name=default
+          else
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              echo "::notice::Static Web Apps can't link a backend to a pull request environment; skipping."
+              exit 0
+            fi
+            backend="$PREVIEW_BACKEND"
+            env_name="$ENV_NAME"
+          fi
+          linked=$(az staticwebapp backends show --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" \
+            --environment-name "$env_name" -o json 2>/dev/null || echo "[]")
+          if grep -qiF -- "$backend" <<<"$linked"; then
+            echo "Backend already linked to $env_name."
+            exit 0
+          fi
+          args=(--name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" --environment-name "$env_name" --backend-resource-id "$backend")
+          if [[ -n "$BACKEND_REGION" ]]; then args+=(--backend-region "$BACKEND_REGION"); fi
+          az staticwebapp backends link "${args[@]}" > /dev/null
+          echo "Linked backend to $env_name."
+
+      - name: Allow the preview in storage CORS
+        if: steps.config.outputs.azure == 'true' && steps.target.outputs.environment == 'preview' && inputs.storage-account != ''
+        uses: jamesconsultingllc/manage-storage-cors-action@5f1fddecd12c4c79666e41d4759cce5f9f32266b # fix/review-hardening
+        with:
+          action: add
+          storage-account: ${{ inputs.storage-account }}
+          origin: ${{ steps.envname.outputs.origin }}
+          methods: ${{ inputs.cors-methods }}
+          allowed-headers: ${{ inputs.cors-allowed-headers }}
+          exposed-headers: ${{ inputs.cors-exposed-headers }}
+          max-age: ${{ inputs.cors-max-age }}
+
+      - name: Remove CORS for deleted previews
+        if: steps.config.outputs.azure == 'true' && steps.target.outputs.environment == 'preview' && inputs.storage-account != ''
+        uses: jamesconsultingllc/manage-storage-cors-action@5f1fddecd12c4c79666e41d4759cce5f9f32266b # fix/review-hardening
+        with:
+          action: prune
+          storage-account: ${{ inputs.storage-account }}
+          origin-pattern: ${{ steps.envname.outputs.pattern }}
+          keep-origins: ${{ steps.envname.outputs.keep }}
+
+  cleanup:
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    name: Close Pull Request
+    environment: preview
+    steps:
+      - name: Check cleanup configuration
+        id: config
+        env:
+          SWA_NAME: ${{ inputs.static-web-app-name }}
+          RESOURCE_GROUP: ${{ inputs.resource-group }}
+          AZURE_CLIENT_ID: ${{ secrets.azure-client-id }}
+          AZURE_TENANT_ID: ${{ secrets.azure-tenant-id }}
+          AZURE_SUBSCRIPTION_ID: ${{ secrets.azure-subscription-id }}
+        run: |
+          if [[ -n "$SWA_NAME" && -n "$RESOURCE_GROUP" && -n "$AZURE_CLIENT_ID" && -n "$AZURE_TENANT_ID" && -n "$AZURE_SUBSCRIPTION_ID" ]]; then
+            echo "azure=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Preview cleanup beyond closing the pull request environment is skipped: provide static-web-app-name, resource-group and the Azure OIDC secrets."
+            echo "azure=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve preview environment name
+        id: resolve
+        if: steps.config.outputs.azure == 'true'
+        uses: jamesconsultingllc/resolve-swa-environment-action@b1ffe664d0ebee70f165584e023ba89de8cad256 # fix/review-hardening
+        with:
+          branch: ${{ github.event.pull_request.head.ref }}
+          detect-source: 'false'
+
+      - name: Azure Login with OIDC
+        if: steps.config.outputs.azure == 'true'
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.azure-client-id }}
+          tenant-id: ${{ secrets.azure-tenant-id }}
+          subscription-id: ${{ secrets.azure-subscription-id }}
+
+      # A merged branch's preview is no longer needed; unmerged branches keep theirs.
+      - name: Delete the merged branch preview
+        if: steps.config.outputs.azure == 'true' && github.event.pull_request.merged
+        env:
+          SWA_NAME: ${{ inputs.static-web-app-name }}
+          RESOURCE_GROUP: ${{ inputs.resource-group }}
+          BRANCH_ENV: ${{ steps.resolve.outputs.sanitized-branch }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PRODUCTION_BRANCH: ${{ inputs.production-branch }}
+          PLAN: ${{ inputs.plan }}
+          PREVIEW_BACKEND: ${{ inputs.preview-backend-resource-id }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_REF" == "$PRODUCTION_BRANCH" ]]; then exit 0; fi
+          names=$(az staticwebapp environment list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" --query "[].name" -o tsv)
+          if ! grep -qxF -- "$BRANCH_ENV" <<<"$names"; then
+            echo "No preview environment named $BRANCH_ENV."
+            exit 0
+          fi
+          if [[ "$PLAN" == standard && -n "$PREVIEW_BACKEND" ]]; then
+            az staticwebapp backends unlink --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" \
+              --environment-name "$BRANCH_ENV" > /dev/null || echo "::notice::No backend was linked to $BRANCH_ENV."
+          fi
+          az staticwebapp environment delete --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" \
+            --environment-name "$BRANCH_ENV" --yes
+          echo "Deleted preview environment $BRANCH_ENV."
+
+      - name: Close the pull request preview
+        uses: Azure/static-web-apps-deploy@4d27395796ac319302594769cfe812bd207490b1 # v1 branch
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.static-web-apps-token }}
+          action: close
+
+      - name: List remaining environments
+        id: remaining
+        if: steps.config.outputs.azure == 'true' && inputs.storage-account != ''
+        env:
+          SWA_NAME: ${{ inputs.static-web-app-name }}
+          RESOURCE_GROUP: ${{ inputs.resource-group }}
+          PR_ENV: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          envs=$(az staticwebapp environment list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" -o json)
+          default_host=$(az staticwebapp show --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" --query defaultHostname -o tsv)
+          # The pull request environment may still be shutting down; don't keep its origin.
+          keep=$(jq -r --arg pr "$PR_ENV" 'def p($k): .[$k] // .properties[$k];
+            map(select(.name != $pr) | p("hostname") // empty | "https://" + .) | join(",")' <<<"$envs")
+          {
+            echo "keep=$keep"
+            echo "pattern=https://${default_host%%.*}-*"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Remove CORS for closed previews
+        if: steps.remaining.outputs.pattern != ''
+        uses: jamesconsultingllc/manage-storage-cors-action@5f1fddecd12c4c79666e41d4759cce5f9f32266b # fix/review-hardening
+        with:
+          action: prune
+          storage-account: ${{ inputs.storage-account }}
+          origin-pattern: ${{ steps.remaining.outputs.pattern }}
+          keep-origins: ${{ steps.remaining.outputs.keep }}

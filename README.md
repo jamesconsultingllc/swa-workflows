@@ -90,6 +90,7 @@ inputs plus the Standard-only ones below.
 
 | Input | Default | Description |
 |---|---|---|
+| `runs-on` | `ubuntu-latest` | Runner for every job: one label, or a JSON list such as `["self-hosted", "Linux"]`. Self-hosted runners must be Linux with Docker (the deploy step is a container action) and, for the Azure features, the Azure CLI and `jq` |
 | `app-location` | `/` | App source path |
 | `api-location` | | Managed Functions API path |
 | `output-location` | `dist` | Built output, relative to `app-location` |

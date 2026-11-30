@@ -9,6 +9,10 @@ name: Static Web App (Standard plan)
 on:
   workflow_call:
     inputs:
+      runs-on:
+        description: 'Runner for every job: one label, or a JSON list such as ["self-hosted", "Linux"]. Self-hosted runners must be Linux with Docker (the deploy action is a container action), plus the Azure CLI and jq when the Azure features are used.'
+        type: string
+        default: 'ubuntu-latest'
       app-location:
         description: 'App source path'
         type: string
@@ -126,6 +130,7 @@ jobs:
     uses: ./.github/workflows/swa.yml
     with:
       plan: standard
+      runs-on: ${{ inputs.runs-on }}
       app-location: ${{ inputs.app-location }}
       api-location: ${{ inputs.api-location }}
       output-location: ${{ inputs.output-location }}

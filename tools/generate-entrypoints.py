@@ -6,6 +6,10 @@ from pathlib import Path
 
 # (name, type, default, description, plans)
 INPUTS = [
+    ("runs-on", "string", "ubuntu-latest",
+     'Runner for every job: one label, or a JSON list such as ["self-hosted", "Linux"]. Self-hosted runners must be '
+     "Linux with Docker (the deploy action is a container action), plus the Azure CLI and jq when the Azure features are used.",
+     {"free", "standard"}),
     ("app-location", "string", "/", "App source path", {"free", "standard"}),
     ("api-location", "string", "", "Managed Functions API path (empty for none)", {"free", "standard"}),
     ("output-location", "string", "dist", "Built app output path, relative to app-location", {"free", "standard"}),

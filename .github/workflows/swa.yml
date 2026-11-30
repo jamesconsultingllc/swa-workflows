@@ -9,6 +9,10 @@ on:
         description: free or standard
         type: string
         required: true
+      runs-on:
+        description: Runner label, or a JSON list of labels
+        type: string
+        default: ubuntu-latest
       app-location:
         type: string
         default: /
@@ -101,7 +105,7 @@ jobs:
       github.event_name != 'pull_request' ||
       (github.event.action != 'closed' &&
        !(inputs.skip-feature-pull-request-previews && startsWith(github.head_ref, 'feature/')))
-    runs-on: ubuntu-latest
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     name: Build and Deploy
     # A fixed environment name gives Azure a stable OIDC subject (repo:<caller>:environment:<name>).
     environment: >-
@@ -431,7 +435,7 @@ jobs:
 
   cleanup:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'
-    runs-on: ubuntu-latest
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     name: Close Pull Request
     environment: preview
     steps:

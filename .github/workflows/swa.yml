@@ -189,7 +189,7 @@ jobs:
 
       - name: Resolve environment
         id: resolve
-        uses: jamesconsultingllc/resolve-swa-environment-action@b1ffe664d0ebee70f165584e023ba89de8cad256 # fix/review-hardening
+        uses: jamesconsultingllc/resolve-swa-environment-action@bd0e10cb45e4472b8eebf4b9d936c9590a974979 # v1.0.2
         with:
           branch-mappings: ${{ format('{{"{0}":"production","*":"$sanitized"}}', inputs.production-branch) }}
           detect-source: 'false'
@@ -332,7 +332,7 @@ jobs:
 
       - name: Copy production settings into the preview
         if: steps.config.outputs.azure == 'true' && steps.target.outputs.environment == 'preview' && inputs.sync-settings
-        uses: jamesconsultingllc/sync-swa-settings-action@b407013c81a9d176f5e5883dd508c07de7b575e7 # fix/review-hardening
+        uses: jamesconsultingllc/sync-swa-settings-action@e7393d1ee4e75ca48ec5fc9735f801aebe1dd7c3 # v1.2.0
         with:
           swa-name: ${{ inputs.static-web-app-name }}
           resource-group: ${{ inputs.resource-group }}
@@ -414,7 +414,7 @@ jobs:
 
       - name: Allow the preview in storage CORS
         if: steps.config.outputs.azure == 'true' && steps.target.outputs.environment == 'preview' && inputs.storage-account != ''
-        uses: jamesconsultingllc/manage-storage-cors-action@5f1fddecd12c4c79666e41d4759cce5f9f32266b # fix/review-hardening
+        uses: jamesconsultingllc/manage-storage-cors-action@2411efafe8b366203727ad9024ede6e62144c38c # v1.1.0
         with:
           action: add
           storage-account: ${{ inputs.storage-account }}
@@ -426,7 +426,7 @@ jobs:
 
       - name: Remove CORS for deleted previews
         if: steps.config.outputs.azure == 'true' && steps.target.outputs.environment == 'preview' && inputs.storage-account != ''
-        uses: jamesconsultingllc/manage-storage-cors-action@5f1fddecd12c4c79666e41d4759cce5f9f32266b # fix/review-hardening
+        uses: jamesconsultingllc/manage-storage-cors-action@2411efafe8b366203727ad9024ede6e62144c38c # v1.1.0
         with:
           action: prune
           storage-account: ${{ inputs.storage-account }}
@@ -458,7 +458,7 @@ jobs:
       - name: Resolve preview environment name
         id: resolve
         if: steps.config.outputs.azure == 'true'
-        uses: jamesconsultingllc/resolve-swa-environment-action@b1ffe664d0ebee70f165584e023ba89de8cad256 # fix/review-hardening
+        uses: jamesconsultingllc/resolve-swa-environment-action@bd0e10cb45e4472b8eebf4b9d936c9590a974979 # v1.0.2
         with:
           branch: ${{ github.event.pull_request.head.ref }}
           detect-source: 'false'
@@ -525,7 +525,7 @@ jobs:
 
       - name: Remove CORS for closed previews
         if: steps.remaining.outputs.pattern != ''
-        uses: jamesconsultingllc/manage-storage-cors-action@5f1fddecd12c4c79666e41d4759cce5f9f32266b # fix/review-hardening
+        uses: jamesconsultingllc/manage-storage-cors-action@2411efafe8b366203727ad9024ede6e62144c38c # v1.1.0
         with:
           action: prune
           storage-account: ${{ inputs.storage-account }}

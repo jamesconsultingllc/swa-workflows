@@ -13,16 +13,20 @@ on:
         description: 'Runner for every job: one label, or a JSON list such as ["self-hosted", "Linux"]. Self-hosted runners must be Linux with Docker (the deploy action is a container action), plus the Azure CLI and jq when the Azure features are used.'
         type: string
         default: 'ubuntu-latest'
+      artifact-name:
+        description: 'Optional deploy-ready artifact from this workflow run. App/API paths are relative to its root; both builds are skipped.'
+        type: string
+        default: ''
       app-location:
-        description: 'App source path'
+        description: 'App source path, or deploy-ready app directory inside artifact-name'
         type: string
         default: '/'
       api-location:
-        description: 'Managed Functions API path (empty for none)'
+        description: 'Managed Functions source or published directory inside artifact-name (empty for none)'
         type: string
         default: ''
       output-location:
-        description: 'Built app output path, relative to app-location'
+        description: 'Built app output path, relative to app-location; ignored with artifact-name'
         type: string
         default: 'dist'
       production-branch:
@@ -30,7 +34,7 @@ on:
         type: string
         default: 'main'
       environment-marker-file:
-        description: 'Optional file written before the build with {"environment":"production"|"preview"}. The build also gets DEPLOY_ENVIRONMENT and VITE_DEPLOY_ENVIRONMENT.'
+        description: 'Optional file written with {"environment":"production"|"preview"} before deployment. Relative to the checkout in source mode, or artifact root in prebuilt mode (inside app/API output). Source builds also get DEPLOY_ENVIRONMENT and VITE_DEPLOY_ENVIRONMENT.'
         type: string
         default: ''
       skip-feature-pull-request-previews:
@@ -111,6 +115,7 @@ jobs:
     with:
       plan: free
       runs-on: ${{ inputs.runs-on }}
+      artifact-name: ${{ inputs.artifact-name }}
       app-location: ${{ inputs.app-location }}
       api-location: ${{ inputs.api-location }}
       output-location: ${{ inputs.output-location }}

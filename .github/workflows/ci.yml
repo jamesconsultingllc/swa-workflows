@@ -24,3 +24,6 @@ jobs:
         run: |
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
           ./actionlint -color
+
+      - name: Test prebuilt deployment preparation
+        run: python3 -m unittest discover -s tests -v

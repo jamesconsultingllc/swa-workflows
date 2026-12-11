@@ -72,6 +72,130 @@ jobs:
 Pin the workflow to a commit SHA. For the Standard plan, use `standard.yml`; it accepts the same
 inputs plus the Standard-only ones below.
 
+## Deploy prebuilt artifacts
+
+`free.yml`, `standard.yml` and the shared `swa.yml` accept the optional string input
+`artifact-name`, defaulting to `''`. Leave it empty to keep the existing source checkout and build
+behavior, including the source-mode path defaults.
+
+Set `artifact-name` to an exact artifact name, without leading or trailing whitespace, to deploy
+output built by an earlier job in the **same caller workflow run**. The workflow downloads only that
+artifact with `actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093` (v4.3.0).
+There is no cross-run, repository or token override. The caller source checkout is skipped; a fresh,
+isolated directory inside the workspace holds the artifact so the deployment Docker container can
+mount it. A missing artifact or invalid output fails deployment; there is no fallback to a source
+build.
+
+- Set `app-location` to the deploy-ready frontend directory inside the artifact, usually `app`.
+  `/` or `.` selects the artifact root. The selected app directory must exist and contain files.
+- Set `api-location` to the published Functions directory, usually `api`, which must contain
+  `host.json`. Leave it empty for no managed API.
+- Output paths must be relative to the artifact root (with `/` as the root alias above), with no
+  parent traversal or escape outside that root.
+- `output-location` is ignored and forced empty. Both `skip_app_build` and `skip_api_build` are set
+  to `true`; no source build runs in the reusable workflow.
+- In artifact mode, `environment-marker-file` is artifact-root-relative and must be **inside the
+  selected app or API output**, for example `api/deployment-environment.json`. It is written after
+  download and before deployment with `{"environment":"production"}` or `{"environment":"preview"}`.
+  Only a push to `production-branch` is production. In source mode, the marker remains
+  checkout-relative and is written before the build.
+
+`DEPLOY_ENVIRONMENT` and `VITE_DEPLOY_ENVIRONMENT` set by the reusable workflow cannot rewrite a
+prebuilt frontend bundle. Choose frontend environment values in the caller's build job using the
+same production test: a push to `production-branch`. If that branch changes, update the caller's
+build test too.
+
+Preview limits, settings synchronization and exclusions, cleanup, and the `production`/`preview`
+GitHub environments used for OpenID Connect (OIDC) authentication remain unchanged.
+
+### Caller build and deployment example
+
+Replace the build/publish comments below with commands for your project's toolchains and output
+paths. Stage only fresh, deploy-ready `app/` and `api/` output, not source. Authenticate private feeds
+only in the caller's build job; never pass `AZURE_ARTIFACTS_PAT` or a private `.npmrc` to the reusable
+workflow.
+
+Inspect the staging tree before upload. Never upload the entire repository or credential-bearing
+`.npmrc`, `.env` or local settings files. The exclusions below are safeguards, not a substitute for
+inspection. `include-hidden-files: true` preserves the `.azurefunctions` content required by .NET
+isolated Functions, so reviewing hidden files is especially important.
+
+```yaml
+name: Deploy prebuilt Static Web App
+
+on:
+  push:
+    branches: [main, develop, 'feature/**']
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    branches: [main, develop]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  build:
+    if: github.event_name != 'pull_request' || github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    env:
+      DEPLOY_ENVIRONMENT: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'production' || 'preview' }}
+      VITE_DEPLOY_ENVIRONMENT: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'production' || 'preview' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and stage deployment output
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf .swa-deploy
+          mkdir -p .swa-deploy/app .swa-deploy/api
+          # Set up project toolchains and authenticate private feeds in this job.
+          # Run your project's frontend build and Functions publish commands.
+          # Copy only fresh frontend output into .swa-deploy/app/.
+          # Copy only published Functions output into .swa-deploy/api/,
+          # including host.json and hidden .azurefunctions content.
+          # Inspect .swa-deploy/ for credentials before upload.
+          test -n "$(find .swa-deploy/app -type f -print -quit)"
+          test -f .swa-deploy/api/host.json
+      - name: Upload deployment output
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: swa-deploy
+          path: |
+            .swa-deploy/
+            !.swa-deploy/**/.npmrc
+            !.swa-deploy/**/.env*
+            !.swa-deploy/**/local.settings.json
+            !.swa-deploy/**/.git/**
+          include-hidden-files: true
+          if-no-files-found: error
+
+  swa:
+    needs: build
+    if: >-
+      ${{ !cancelled() &&
+          ((github.event_name == 'pull_request' && github.event.action == 'closed') ||
+           needs.build.result == 'success') }}
+    uses: jamesconsultingllc/swa-workflows/.github/workflows/free.yml@<commit-sha>
+    with:
+      artifact-name: swa-deploy
+      app-location: app
+      api-location: api
+      production-branch: main
+      environment-marker-file: api/deployment-environment.json
+    secrets:
+      static-web-apps-token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+```
+
+The output checks intentionally fail until the project-specific build and staging commands are
+added. For a frontend-only app, omit API staging and its check, leave `api-location` empty, and put
+any marker inside `app/`. The reusable job's guard allows closed pull request cleanup even when
+`build` is skipped, permits deployment only after a successful build, and does not run after
+cancellation. Optional Azure features use the same resource inputs, OIDC secrets and
+`id-token: write` permission shown in the quick start; do not pass build-feed credentials.
+
 ## Azure setup (for the optional features)
 
 1. Create a Microsoft Entra app registration (or user-assigned managed identity) for GitHub Actions.
@@ -88,14 +212,18 @@ inputs plus the Standard-only ones below.
 
 ## Inputs
 
+These common inputs apply to both plan entry points. Path meanings differ between source and
+artifact mode as described below; defaults preserve source-mode behavior.
+
 | Input | Default | Description |
 |---|---|---|
 | `runs-on` | `ubuntu-latest` | Runner for every job: one label, or a JSON list such as `["self-hosted", "Linux"]`. Self-hosted runners must be Linux with Docker (the deploy step is a container action) and, for the Azure features, the Azure CLI and `jq` |
-| `app-location` | `/` | App source path |
-| `api-location` | | Managed Functions API path |
-| `output-location` | `dist` | Built output, relative to `app-location` |
+| `artifact-name` | `''` | Optional string: exact artifact name from the same caller workflow run, without surrounding whitespace; empty keeps source mode |
+| `app-location` | `/` | Source app path, or deploy-ready frontend directory inside the artifact (`app` recommended; `/` or `.` selects its root) |
+| `api-location` | | Source managed Functions path, or published API directory inside the artifact (`api` recommended; must contain `host.json`); empty disables the managed API |
+| `output-location` | `dist` | Built output relative to `app-location` in source mode; ignored and forced empty in artifact mode |
 | `production-branch` | `main` | Pushes to this branch deploy to production |
-| `environment-marker-file` | | File written before the build with `{"environment":"production"\|"preview"}` |
+| `environment-marker-file` | | Environment JSON file: checkout-relative before a source build; artifact-root-relative inside the selected app/API output after download and before deployment |
 | `skip-feature-pull-request-previews` | `true` | Don't create a second preview for pull requests from `feature/*` branches (they deploy on push) |
 | `static-web-app-name`, `resource-group` | | Enable the Azure features |
 | `preview-limit` | `0` | Maximum previews; `0` means the plan maximum |
@@ -125,9 +253,10 @@ Secrets: `static-web-apps-token` (required), `azure-client-id`, `azure-tenant-id
 ## How it works
 
 - **Production vs preview**: only a push to `production-branch` is production. The build receives
-  `DEPLOY_ENVIRONMENT` and `VITE_DEPLOY_ENVIRONMENT`, and `environment-marker-file` lets server code
-  know where it runs. App settings can't carry this, because Static Web Apps copies production
-  settings into new previews.
+  `DEPLOY_ENVIRONMENT` and `VITE_DEPLOY_ENVIRONMENT` in source mode; prebuilt frontend bundles must
+  receive their values during the caller's build. `environment-marker-file` lets server code know
+  where it runs. App settings can't carry this, because Static Web Apps copies production settings
+  into new previews.
 - **Preview names**: branch previews use the branch name with non-alphanumerics removed, lowercase,
   16 characters, as Static Web Apps does. Pull request previews may be named after the pull request
   number; the workflow finds the deployed environment by hostname.
@@ -153,8 +282,45 @@ resources. Configure those on the Static Web App resource.
 ## Development
 
 `free.yml` and `standard.yml` are generated from `tools/generate-entrypoints.py`; edit that file and
-run `python3 tools/generate-entrypoints.py`. CI runs actionlint and fails if the generated files are
-out of date.
+run `python3 tools/generate-entrypoints.py`. Run these checks before merging; CI runs actionlint and
+the unit tests, and fails if the generated files are out of date:
+
+```bash
+python3 tools/generate-entrypoints.py
+git diff --exit-code -- .github/workflows/free.yml .github/workflows/standard.yml
+actionlint
+python3 -m unittest discover -s tests -v
+```
+
+### GitFlow branches and releases
+
+This repository uses GitFlow: `main` contains released versions, and `develop` is the integration
+and default branch. The workflows' default `production-branch` remains `main`.
+
+- Start `feature/*` branches from `develop`; merge them back into `develop` after checks pass.
+- Start `release/<version>` from `develop`. Make stabilization changes only on the release branch.
+  After validation, merge it into `main` with `git merge --no-ff`, create an annotated `v<version>`
+  tag on that release commit (`git tag -a "v<version>" -m "Release v<version>"`), and merge the release
+  branch back into `develop`. Publish a GitHub Release at the validated tag.
+- Start `hotfix/*` branches from `main`. Merge fixes into both `main` and `develop`, and into any
+  active release branch that needs the fix.
+- Preserve merge history; do not rewrite history.
+
+The GitFlow command-line tool is optional; normal Git commands support this process. GitFlow
+metadata is clone-local, so each new clone needs these settings if using tooling that reads them:
+
+```bash
+git config --local gitflow.branch.master main
+git config --local gitflow.branch.develop develop
+git config --local gitflow.prefix.feature feature/
+git config --local gitflow.prefix.release release/
+git config --local gitflow.prefix.hotfix hotfix/
+git config --local gitflow.prefix.support support/
+git config --local gitflow.prefix.versiontag v
+```
+
+These settings describe the branch convention; they do not create branches or change GitHub's
+default branch.
 
 ## License
 

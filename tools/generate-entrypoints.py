@@ -10,13 +10,17 @@ INPUTS = [
      'Runner for every job: one label, or a JSON list such as ["self-hosted", "Linux"]. Self-hosted runners must be '
      "Linux with Docker (the deploy action is a container action), plus the Azure CLI and jq when the Azure features are used.",
      {"free", "standard"}),
-    ("app-location", "string", "/", "App source path", {"free", "standard"}),
-    ("api-location", "string", "", "Managed Functions API path (empty for none)", {"free", "standard"}),
-    ("output-location", "string", "dist", "Built app output path, relative to app-location", {"free", "standard"}),
+    ("artifact-name", "string", "",
+     "Optional deploy-ready artifact from this workflow run. App/API paths are relative to its root; both builds are skipped.",
+     {"free", "standard"}),
+    ("app-location", "string", "/", "App source path, or deploy-ready app directory inside artifact-name", {"free", "standard"}),
+    ("api-location", "string", "", "Managed Functions source or published directory inside artifact-name (empty for none)", {"free", "standard"}),
+    ("output-location", "string", "dist", "Built app output path, relative to app-location; ignored with artifact-name", {"free", "standard"}),
     ("production-branch", "string", "main", "Branch whose pushes deploy to production", {"free", "standard"}),
     ("environment-marker-file", "string", "",
-     'Optional file written before the build with {"environment":"production"|"preview"}. '
-     "The build also gets DEPLOY_ENVIRONMENT and VITE_DEPLOY_ENVIRONMENT.", {"free", "standard"}),
+     'Optional file written with {"environment":"production"|"preview"} before deployment. '
+     "Relative to the checkout in source mode, or artifact root in prebuilt mode (inside app/API output). "
+     "Source builds also get DEPLOY_ENVIRONMENT and VITE_DEPLOY_ENVIRONMENT.", {"free", "standard"}),
     ("skip-feature-pull-request-previews", "boolean", True,
      "Don't deploy pull requests from feature/* branches, which already deploy on push", {"free", "standard"}),
     ("static-web-app-name", "string", "", "Static Web App resource name (enables the Azure features)", {"free", "standard"}),

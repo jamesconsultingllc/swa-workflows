@@ -13,6 +13,10 @@ on:
         description: Runner label, or a JSON list of labels
         type: string
         default: ubuntu-latest
+      artifact-name:
+        description: Optional deploy-ready artifact from the same caller workflow run
+        type: string
+        default: ''
       app-location:
         type: string
         default: /
@@ -181,11 +185,96 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.artifact-name == ''
         with:
           submodules: true
           lfs: false
           # The deploy container leaves .git/config unwritable, so stored credentials can't be cleaned up.
           persist-credentials: false
+
+      - name: Create artifact directory
+        id: artifact
+        if: inputs.artifact-name != ''
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+        run: |
+          set -euo pipefail
+          # Match JavaScript trim whitespace: a trimmed-empty name would download every artifact.
+          whitespace=$' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
+          if [[ -z "$ARTIFACT_NAME" || "$ARTIFACT_NAME" == ["$whitespace"]* ||
+                "$ARTIFACT_NAME" == *["$whitespace"] || "$ARTIFACT_NAME" == *$'\n'* ||
+                "$ARTIFACT_NAME" == *$'\r'* ]]; then
+            echo "::error::artifact-name must be an exact, nonempty name without surrounding whitespace."
+            exit 1
+          fi
+          # Keep a fresh tree inside the workspace mount used by the deploy container.
+          directory=$(mktemp -d "$GITHUB_WORKSPACE/.swa-artifact.XXXXXX")
+          echo "path=${directory#"$GITHUB_WORKSPACE"/}" >> "$GITHUB_OUTPUT"
+
+      - name: Download deployment artifact
+        if: inputs.artifact-name != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ steps.artifact.outputs.path }}
+          # No token/repository/run-id override: only this caller workflow run is eligible.
+
+      - name: Validate prebuilt paths
+        id: prebuilt
+        if: inputs.artifact-name != ''
+        env:
+          ARTIFACT_ROOT: ${{ steps.artifact.outputs.path }}
+          APP_LOCATION: ${{ inputs.app-location }}
+          API_LOCATION: ${{ inputs.api-location }}
+          MARKER_FILE: ${{ inputs.environment-marker-file }}
+        run: |
+          set -euo pipefail
+          if [[ ! -d "$ARTIFACT_ROOT" ]]; then
+            echo "::error::The deployment artifact directory is missing."
+            exit 1
+          fi
+          root=$(realpath -e -- "$ARTIFACT_ROOT")
+          artifact_path() {
+            local path="$1" label="$2" resolved
+            if [[ "$path" == / ]]; then path=.; fi
+            if [[ -z "$path" || "$path" == /* || "$path" == *\\* ||
+                  "$path" == *$'\n'* || "$path" == *$'\r'* || "/$path/" == *"/../"* ]]; then
+              echo "::error::$label must be a path relative to the artifact root, without parent traversal." >&2
+              return 1
+            fi
+            resolved=$(realpath -m -- "$root/$path")
+            if [[ "$resolved" != "$root" && "$resolved" != "$root/"* ]]; then
+              echo "::error::$label must stay inside the artifact." >&2
+              return 1
+            fi
+            printf '%s\n' "$resolved"
+          }
+          app=$(artifact_path "$APP_LOCATION" app-location)
+          if [[ ! -d "$app" ]] || [[ -z "$(find "$app" -type f -print -quit)" ]]; then
+            echo "::error::app-location must contain deploy-ready frontend files in the artifact."
+            exit 1
+          fi
+          api=""
+          if [[ -n "$API_LOCATION" ]]; then
+            api=$(artifact_path "$API_LOCATION" api-location)
+            if [[ ! -d "$api" || ! -f "$api/host.json" ]]; then
+              echo "::error::api-location must contain published Functions output with host.json in the artifact."
+              exit 1
+            fi
+          fi
+          marker=""
+          if [[ -n "$MARKER_FILE" ]]; then
+            marker=$(artifact_path "$MARKER_FILE" environment-marker-file)
+            if [[ "$marker" != "$app/"* ]] && { [[ -z "$api" ]] || [[ "$marker" != "$api/"* ]]; }; then
+              echo "::error::environment-marker-file must be inside the deployed app or API directory."
+              exit 1
+            fi
+          fi
+          {
+            echo "app=$(realpath --relative-to="$GITHUB_WORKSPACE" -- "$app")"
+            echo "api=${api:+$(realpath --relative-to="$GITHUB_WORKSPACE" -- "$api")}"
+            echo "marker=${marker:+$(realpath -m --relative-to="$GITHUB_WORKSPACE" -- "$marker")}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Resolve environment
         id: resolve
@@ -198,7 +287,7 @@ jobs:
         id: target
         env:
           PRODUCTION_BRANCH: ${{ inputs.production-branch }}
-          MARKER_FILE: ${{ inputs.environment-marker-file }}
+          MARKER_FILE: ${{ inputs.artifact-name != '' && steps.prebuilt.outputs.marker || inputs.environment-marker-file }}
           SLOT: ${{ steps.resolve.outputs.target-slot }}
         run: |
           set -euo pipefail
@@ -294,9 +383,11 @@ jobs:
           azure_static_web_apps_api_token: ${{ secrets.static-web-apps-token }}
           repo_token: ${{ github.token }} # used for pull request comments
           action: upload
-          app_location: ${{ inputs.app-location }}
-          api_location: ${{ inputs.api-location }}
-          output_location: ${{ inputs.output-location }}
+          app_location: ${{ inputs.artifact-name != '' && steps.prebuilt.outputs.app || inputs.app-location }}
+          api_location: ${{ inputs.artifact-name != '' && steps.prebuilt.outputs.api || inputs.api-location }}
+          output_location: ${{ inputs.artifact-name == '' && inputs.output-location || '' }}
+          skip_app_build: ${{ inputs.artifact-name != '' }}
+          skip_api_build: ${{ inputs.artifact-name != '' }}
           deployment_environment: ${{ steps.target.outputs.slot }}
 
       - name: Find the deployed environment
@@ -432,6 +523,18 @@ jobs:
           storage-account: ${{ inputs.storage-account }}
           origin-pattern: ${{ steps.envname.outputs.pattern }}
           keep-origins: ${{ steps.envname.outputs.keep }}
+
+      - name: Remove artifact directory
+        if: always() && steps.artifact.outputs.path != ''
+        env:
+          ARTIFACT_ROOT: ${{ steps.artifact.outputs.path }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ARTIFACT_ROOT" =~ ^\.swa-artifact\.[A-Za-z0-9]{6}$ ]]; then
+            echo "::error::Refusing to remove an unexpected artifact directory."
+            exit 1
+          fi
+          rm -rf -- "${GITHUB_WORKSPACE:?}/${ARTIFACT_ROOT:?}"
 
   cleanup:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'

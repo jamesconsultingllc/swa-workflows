@@ -25,5 +25,17 @@ jobs:
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
           ./actionlint -color
 
-      - name: Test prebuilt deployment preparation
+      - name: Fetch the pinned settings action for the contract tests
+        run: |
+          set -euo pipefail
+          command -v jq >/dev/null || { echo "::error::jq is required to run the settings promotion contract tests."; exit 1; }
+          sha=$(grep -m1 -oE 'sync-swa-settings-action@[0-9a-f]{40}' .github/workflows/swa.yml | cut -d@ -f2)
+          dir="$RUNNER_TEMP/sync-swa-settings-action"
+          git init -q "$dir"
+          git -C "$dir" fetch -q --depth 1 https://github.com/jamesconsultingllc/sync-swa-settings-action.git "$sha"
+          git -C "$dir" checkout -q FETCH_HEAD
+          test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+          echo "SYNC_SWA_SETTINGS_ACTION_DIR=$dir" >> "$GITHUB_ENV"
+
+      - name: Test deployment preparation and settings promotion
         run: python3 -m unittest discover -s tests -v

@@ -65,10 +65,10 @@ on:
       cors-max-age:
         type: string
         default: '300'
-      sync-settings:
+      promote-settings:
         type: boolean
         default: false
-      sync-exclude-keys:
+      promote-setting-keys:
         type: string
         default: ''
       production-backend-resource-id:
@@ -134,7 +134,9 @@ jobs:
           SWA_NAME: ${{ inputs.static-web-app-name }}
           RESOURCE_GROUP: ${{ inputs.resource-group }}
           STORAGE_ACCOUNT: ${{ inputs.storage-account }}
-          SYNC_SETTINGS: ${{ inputs.sync-settings }}
+          PRODUCTION_BRANCH: ${{ inputs.production-branch }}
+          PROMOTE_SETTINGS: ${{ inputs.promote-settings }}
+          PROMOTE_KEYS: ${{ inputs.promote-setting-keys }}
           AZURE_CLIENT_ID: ${{ secrets.azure-client-id }}
           AZURE_TENANT_ID: ${{ secrets.azure-tenant-id }}
           AZURE_SUBSCRIPTION_ID: ${{ secrets.azure-subscription-id }}
@@ -167,13 +169,48 @@ jobs:
             exit 1
           fi
 
+          # Settings promotion is fail-closed: it needs an explicit allowlist, which never defaults to "all settings".
+          promote_keys=""
+          if [[ "$PROMOTE_SETTINGS" == true ]]; then
+            export LC_ALL=C # exact names are ASCII; locale-dependent character ranges must not widen the check
+            if [[ "$PRODUCTION_BRANCH" == develop ]]; then
+              echo "::error::promote-settings promotes from the 'develop' environment into production, so production-branch can't be 'develop'."
+              exit 1
+            fi
+            names=()
+            position=0
+            while IFS= read -r key; do
+              key="${key#"${key%%[![:space:]]*}"}"
+              key="${key%"${key##*[![:space:]]}"}"
+              [[ -z "$key" ]] && continue
+              position=$((position + 1))
+              if [[ ! "$key" =~ ^[A-Za-z0-9_][A-Za-z0-9_.:-]*$ ]]; then
+                echo "::error::promote-setting-keys entry $position is not an exact setting name (letters, digits, '_', '.', ':', '-'; no globs)."
+                exit 1
+              fi
+              names+=("$key")
+            done < <(tr ',\r' '\n\n' <<<"$PROMOTE_KEYS")
+            if (( ${#names[@]} == 0 )); then
+              echo "::error::promote-settings requires promote-setting-keys: the exact non-secret settings approved for promotion."
+              exit 1
+            fi
+            if [[ -n "$(printf '%s\n' "${names[@]}" | tr '[:upper:]' '[:lower:]' | sort | uniq -d)" ]]; then
+              echo "::error::promote-setting-keys lists the same setting more than once."
+              exit 1
+            fi
+            promote_keys=$(IFS=,; printf '%s' "${names[*]}")
+          elif [[ -n "${PROMOTE_KEYS//[[:space:],]/}" ]]; then
+            echo "::error::promote-setting-keys has no effect without promote-settings: true."
+            exit 1
+          fi
+
           # Azure features need the OIDC secrets plus the Static Web App's name and resource group.
           azure_ready=false
           if [[ -n "$AZURE_CLIENT_ID" && -n "$AZURE_TENANT_ID" && -n "$AZURE_SUBSCRIPTION_ID" ]]; then azure_ready=true; fi
           swa_known=false
           if [[ -n "$SWA_NAME" && -n "$RESOURCE_GROUP" ]]; then swa_known=true; fi
           wanted=false
-          if [[ -n "$STORAGE_ACCOUNT" || "$SYNC_SETTINGS" == true || -n "$PRODUCTION_BACKEND$PREVIEW_BACKEND$KEY_VAULT" ]]; then wanted=true; fi
+          if [[ -n "$STORAGE_ACCOUNT" || -n "$PRODUCTION_BACKEND$PREVIEW_BACKEND$KEY_VAULT" ]]; then wanted=true; fi
           if [[ "$wanted" == true ]] && { [[ "$azure_ready" == false ]] || [[ "$swa_known" == false ]]; }; then
             echo "::notice::Azure features are skipped: provide static-web-app-name, resource-group and the azure-client-id, azure-tenant-id and azure-subscription-id secrets."
           fi
@@ -182,6 +219,7 @@ jobs:
           {
             echo "limit=$limit"
             echo "azure=$azure"
+            echo "promote-keys=$promote_keys"
           } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -199,11 +237,23 @@ jobs:
           ARTIFACT_NAME: ${{ inputs.artifact-name }}
         run: |
           set -euo pipefail
-          # Match JavaScript trim whitespace: a trimmed-empty name would download every artifact.
-          whitespace=$' \t\n\v\f\r\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
-          if [[ -z "$ARTIFACT_NAME" || "$ARTIFACT_NAME" == ["$whitespace"]* ||
-                "$ARTIFACT_NAME" == *["$whitespace"] || "$ARTIFACT_NAME" == *$'\n'* ||
-                "$ARTIFACT_NAME" == *$'\r'* ]]; then
+          # Match JavaScript trim whitespace: a trimmed-empty name would download every artifact. The characters
+          # are spelled as UTF-8 bytes and compared bytewise so the result never depends on the runner's locale.
+          # Line breaks are refused anywhere in the name, so they need no entry in the list.
+          export LC_ALL=C
+          whitespace=(
+            ' ' $'\t' $'\v' $'\f'
+            $'\xc2\xa0' $'\xe1\x9a\x80'
+            $'\xe2\x80\x80' $'\xe2\x80\x81' $'\xe2\x80\x82' $'\xe2\x80\x83' $'\xe2\x80\x84' $'\xe2\x80\x85'
+            $'\xe2\x80\x86' $'\xe2\x80\x87' $'\xe2\x80\x88' $'\xe2\x80\x89' $'\xe2\x80\x8a'
+            $'\xe2\x80\xa8' $'\xe2\x80\xa9' $'\xe2\x80\xaf' $'\xe2\x81\x9f' $'\xe3\x80\x80' $'\xef\xbb\xbf'
+          )
+          valid=true
+          if [[ -z "$ARTIFACT_NAME" || "$ARTIFACT_NAME" == *$'\n'* || "$ARTIFACT_NAME" == *$'\r'* ]]; then valid=false; fi
+          for space in "${whitespace[@]}"; do
+            if [[ "$ARTIFACT_NAME" == "$space"* || "$ARTIFACT_NAME" == *"$space" ]]; then valid=false; fi
+          done
+          if [[ "$valid" != true ]]; then
             echo "::error::artifact-name must be an exact, nonempty name without surrounding whitespace."
             exit 1
           fi
@@ -314,6 +364,18 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Deploying to $environment${slot:+ ($slot)}"
 
+      - name: Check settings promotion prerequisites
+        if: steps.target.outputs.environment == 'production' && inputs.promote-settings
+        env:
+          AZURE_READY: ${{ steps.config.outputs.azure }}
+        run: |
+          set -euo pipefail
+          # Never a silent skip: an explicit promotion request that can't run fails the production deployment.
+          if [[ "$AZURE_READY" != true ]]; then
+            echo "::error::promote-settings needs static-web-app-name, resource-group and the azure-client-id, azure-tenant-id and azure-subscription-id secrets."
+            exit 1
+          fi
+
       - name: Azure Login with OIDC
         if: steps.config.outputs.azure == 'true'
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
@@ -356,6 +418,8 @@ jobs:
             exit 1
           fi
 
+          # The exact develop environment is the promotion source, so it is never a candidate for deletion.
+          PROTECTED="$PROTECTED,develop"
           protected_json=$(jq -Rc --arg s "$SLOT" --arg pr "$PR_NUMBER" \
             'split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0)) + [$s, $pr]' <<<"$PROTECTED")
           need=$((count - LIMIT + 1))
@@ -370,6 +434,23 @@ jobs:
             az staticwebapp environment delete --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" \
               --environment-name "$victim" --yes
           done
+
+      # Develop is the only source and production the only target; there is no reverse or preview copy. The
+      # shared action runs in strict add-only mode: exact environment names, only the approved keys, existing
+      # production values (empty ones included) preserved, and every problem a failure that stops the deployment.
+      # Secrets stay a manual step. It runs before the production deployment so the release finds its settings.
+      - name: Promote approved develop settings to production
+        if: steps.target.outputs.environment == 'production' && inputs.promote-settings
+        uses: jamesconsultingllc/sync-swa-settings-action@5ccb15127e2c208f796c1be500672fb37f9ebfdd # v1.3.0
+        with:
+          swa-name: ${{ inputs.static-web-app-name }}
+          resource-group: ${{ inputs.resource-group }}
+          source-environment: develop
+          target-environment: production
+          direction: one-way
+          overwrite: 'false'
+          strict: 'true'
+          include-keys: ${{ steps.config.outputs.promote-keys }}
 
       - name: Build And Deploy
         id: builddeploy
@@ -420,17 +501,6 @@ jobs:
             echo "pattern=https://${default_host%%.*}-*"
           } >> "$GITHUB_OUTPUT"
           echo "Deployed environment: $name ($host)"
-
-      - name: Copy production settings into the preview
-        if: steps.config.outputs.azure == 'true' && steps.target.outputs.environment == 'preview' && inputs.sync-settings
-        uses: jamesconsultingllc/sync-swa-settings-action@e7393d1ee4e75ca48ec5fc9735f801aebe1dd7c3 # v1.2.0
-        with:
-          swa-name: ${{ inputs.static-web-app-name }}
-          resource-group: ${{ inputs.resource-group }}
-          source-environment: production
-          target-environment: ${{ steps.envname.outputs.name }}
-          overwrite: 'true'
-          exclude-keys: ${{ inputs.sync-exclude-keys }}
 
       - name: Set preview settings from Key Vault
         if: >-
@@ -588,6 +658,12 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$HEAD_REF" == "$PRODUCTION_BRANCH" ]]; then exit 0; fi
+          # A merged develop branch must not remove the production promotion source, regardless of which
+          # caller workflow triggered cleanup or whether that caller enables promotion.
+          if [[ "$BRANCH_ENV" == develop ]]; then
+            echo "::notice::Keeping the 'develop' preview environment: it is the settings promotion source."
+            exit 0
+          fi
           names=$(az staticwebapp environment list --name "$SWA_NAME" --resource-group "$RESOURCE_GROUP" --query "[].name" -o tsv)
           if ! grep -qxF -- "$BRANCH_ENV" <<<"$names"; then
             echo "No preview environment named $BRANCH_ENV."

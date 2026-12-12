@@ -15,7 +15,9 @@ pull request. Optional Azure features, enabled when you provide an Azure login:
   least recently updated preview (`preview-limit-policy: delete-oldest`).
 - **Storage CORS**: allow each preview's address in a storage account (for browser uploads) and
   remove addresses of previews that no longer exist.
-- **Settings sync**: copy production app settings into each preview, except excluded keys.
+- **Settings promotion**: on production deployments, add approved non-secret settings from the
+  `develop` environment that production lacks (add-only; existing production values and secrets
+  stay as they are). Nothing is copied into `develop` or previews.
 - **Cleanup**: when a pull request is merged, delete its branch's preview.
 - **Standard only**: link an API backend (Function App, App Service, Container App or API
   Management) to production and to branch previews, and set preview settings from a Key Vault.
@@ -105,8 +107,8 @@ prebuilt frontend bundle. Choose frontend environment values in the caller's bui
 same production test: a push to `production-branch`. If that branch changes, update the caller's
 build test too.
 
-Preview limits, settings synchronization and exclusions, cleanup, and the `production`/`preview`
-GitHub environments used for OpenID Connect (OIDC) authentication remain unchanged.
+Preview limits, settings promotion, cleanup, and the `production`/`preview` GitHub environments
+used for OpenID Connect (OIDC) authentication behave the same in artifact mode.
 
 ### Caller build and deployment example
 
@@ -196,6 +198,76 @@ any marker inside `app/`. The reusable job's guard allows closed pull request cl
 cancellation. Optional Azure features use the same resource inputs, OIDC secrets and
 `id-token: write` permission shown in the quick start; do not pass build-feed credentials.
 
+## Promote develop settings to production
+
+Develop is the source and production is the target. This workflow only ever moves settings from the
+Static Web Apps `develop` environment to production: it never copies from production, into
+`develop` or into a preview, and there is no two-way mode. (Azure itself may seed a new preview from
+production; that is platform behaviour, not something this workflow does.) The workflow doesn't
+decide what is secret: it promotes exactly the keys you approve, so approve only non-secret
+settings and update secrets in production by hand.
+
+```yaml
+jobs:
+  swa:
+    uses: jamesconsultingllc/swa-workflows/.github/workflows/standard.yml@<commit-sha>
+    with:
+      static-web-app-name: ${{ vars.AZURE_STATIC_WEB_APP_NAME }}
+      resource-group: ${{ vars.AZURE_RESOURCE_GROUP }}
+      promote-settings: true
+      promote-setting-keys: |
+        PUBLIC_API_BASE_URL
+        FEATURE_CHECKOUT
+    secrets:
+      static-web-apps-token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+      azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+      azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+      azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+```
+
+- **When it runs**: only for a push to `production-branch`, before that production deployment so the
+  release finds its settings. Preview, pull request and other runs never read or write settings for
+  this feature. If it can't run (for example the Azure inputs or secrets are missing), the
+  production deployment fails; it is never skipped silently.
+- **Source**: the existing environment named exactly `develop`, which is the preview a push to the
+  `develop` branch deploys. There is no name matching: a missing `develop` environment, or any
+  failure reading settings, fails the deployment. Preview-limit eviction and merged-branch cleanup
+  never delete `develop`, even when a particular caller has promotion disabled, because another
+  caller may use the same Static Web App for promotion. `production-branch` can't be `develop`.
+- **Allowlist**: `promote-setting-keys` lists exact setting names, one per line or comma-separated.
+  There are no globs, nothing is guessed to be a secret from its name and there is no "everything
+  except" list. An empty, invalid or duplicated list fails on every run, and so does a list without
+  `promote-settings: true`. An approved key that is missing from `develop` fails the promotion, so a
+  typo can't pass silently.
+- **Add-only**: a key is added only when production doesn't have it. Existing production values are
+  never changed, including existing empty strings, which count as existing settings.
+- **Refused, all-or-nothing**: an approved key whose `develop` value is empty and would be added, or
+  is a Key Vault reference (it would point production at `develop`'s vault), stops the whole
+  promotion. So does a `DEVELOPMENT_`-prefixed key: the shared action never sends dev-only settings
+  to production, so listing one fails loudly instead of being skipped. The allowlist approves
+  non-secret keys; this safeguard only refuses known dev-only ones and doesn't classify anything
+  else. Every input, environment and per-key check runs before the single write, so a refusal
+  changes nothing.
+- **Failed writes**: if the write itself fails or times out, Azure may or may not have applied it.
+  Check production's settings before re-running; a re-run only adds keys that are still missing.
+- **Output**: only setting names and counts are logged, never values.
+- **Access**: the `production` GitHub environment's identity reads `develop` and writes production
+  with the same Contributor role on the Static Web App described under Azure setup.
+
+**Make this workflow the only writer of production settings while it runs.** The Azure CLI has no
+atomic add: `az staticwebapp appsettings set` reads all production settings and writes the complete
+set back. "Add-only" therefore means the workflow only chooses keys that were absent when it read
+production; it is not an atomic guarantee. A manual edit, secret rotation or other automation that
+changes production settings between that read and write can be lost, or have a newly added key
+overwritten. Pause manual changes and other automation during production deployments, and serialize
+production deployments in the caller, for example:
+
+```yaml
+concurrency:
+  group: swa-${{ github.ref == 'refs/heads/main' && 'production' || github.ref }}
+  cancel-in-progress: false
+```
+
 ## Azure setup (for the optional features)
 
 1. Create a Microsoft Entra app registration (or user-assigned managed identity) for GitHub Actions.
@@ -234,8 +306,8 @@ artifact mode as described below; defaults preserve source-mode behavior.
 | `cors-allowed-headers` | `content-type,x-ms-blob-type` | CORS allowed headers |
 | `cors-exposed-headers` | `etag,x-ms-request-id` | CORS exposed headers |
 | `cors-max-age` | `300` | Preflight cache in seconds |
-| `sync-settings` | `false` | Copy production settings into each preview |
-| `sync-exclude-keys` | | Comma-separated names or globs never copied |
+| `promote-settings` | `false` | On production deployments only, add missing approved settings from the `develop` environment to production (add-only; see [Promote develop settings to production](#promote-develop-settings-to-production)) |
+| `promote-setting-keys` | | Exact names of the non-secret settings approved for promotion, one per line or comma-separated; required with `promote-settings` |
 
 Standard only:
 
@@ -265,13 +337,33 @@ Secrets: `static-web-apps-token` (required), `azure-client-id`, `azure-tenant-id
 - **Storage CORS**: after each preview deploy the preview's origin is added, then origins matching
   `https://<app>-*` that don't belong to an existing environment are removed. Production and other
   origins are never touched. A closed pull request's origin is removed in the cleanup job.
-- **Settings sync**: production → preview with overwrite, skipping `sync-exclude-keys` and Key Vault
-  references (which resolve only in production). Standard Key Vault settings are applied afterwards.
+- **Settings promotion**: only on a push to `production-branch`, and before that deployment, when
+  `promote-settings` is true: approved keys that exist in `develop` but not in production are added
+  to production. It is strict, one-way and add-only; see the section above. Nothing is copied from
+  production, and previews never receive copied settings from this workflow.
+- **Preview Key Vault settings (Standard)**: after each preview deploy, the mapped Key Vault
+  secrets are set in that preview.
 - **Cleanup**: on a merged pull request, the head branch's preview is deleted (after unlinking a
   Standard backend), then the pull request preview is closed.
 
 Not handled here: password protection, custom domains, enterprise-grade edge and provisioning
 resources. Configure those on the Static Web App resource.
+
+## Upgrading from v1
+
+v2 removes the production → preview settings copy, a breaking change:
+
+- Remove `sync-settings` and `sync-exclude-keys` from callers. Once a caller pins v2, passing them is
+  rejected as an invalid input. Previews no longer receive production settings from this workflow;
+  Standard callers can set preview values from Key Vault with `preview-key-vault-settings`.
+- Opt in to the new, opposite direction with `promote-settings` and `promote-setting-keys` (see
+  above). It is off by default, so nothing is promoted until a caller approves specific keys.
+- Callers pinned to a v1 commit SHA are unaffected until they update the pin.
+- Also fixed in v2: `artifact-name` validation no longer depends on the runner's locale. In v1.0.0 a
+  runner with a C/POSIX locale accepted names with leading or trailing Unicode whitespace, such as
+  U+FEFF or U+2000, which `actions/download-artifact` trims, so the artifact it fetched could differ
+  from the validated name; a name that trims to empty selects every artifact. v1.0.0 itself is
+  unchanged.
 
 ## Built on
 

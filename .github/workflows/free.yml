@@ -81,12 +81,12 @@ on:
         description: 'CORS preflight cache in seconds'
         type: string
         default: '300'
-      sync-settings:
-        description: 'Copy production app settings into each preview'
+      promote-settings:
+        description: 'On production deployments only, add missing approved settings from the Static Web Apps develop environment to production. Add-only: existing production values are preserved. Needs promote-setting-keys'
         type: boolean
         default: false
-      sync-exclude-keys:
-        description: 'Comma-separated setting names or globs never copied into previews'
+      promote-setting-keys:
+        description: 'Exact names of the non-secret settings approved for promotion, one per line or comma-separated (required with promote-settings)'
         type: string
         default: ''
     secrets:
@@ -132,8 +132,8 @@ jobs:
       cors-allowed-headers: ${{ inputs.cors-allowed-headers }}
       cors-exposed-headers: ${{ inputs.cors-exposed-headers }}
       cors-max-age: ${{ inputs.cors-max-age }}
-      sync-settings: ${{ inputs.sync-settings }}
-      sync-exclude-keys: ${{ inputs.sync-exclude-keys }}
+      promote-settings: ${{ inputs.promote-settings }}
+      promote-setting-keys: ${{ inputs.promote-setting-keys }}
     secrets:
       static-web-apps-token: ${{ secrets.static-web-apps-token }}
       azure-client-id: ${{ secrets.azure-client-id }}

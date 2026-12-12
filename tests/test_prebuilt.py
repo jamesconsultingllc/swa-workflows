@@ -3,27 +3,11 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
-import textwrap
 import unittest
 
-
-WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "swa.yml"
-BASH = shutil.which("bash")
-
-
-def step_script(name):
-    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
-    start = lines.index(f"      - name: {name}")
-    start = lines.index("        run: |", start) + 1
-    script = []
-    for line in lines[start:]:
-        if line.strip() and not line.startswith("          "):
-            break
-        script.append(line)
-    return textwrap.dedent("\n".join(script))
+from workflow_support import BASH, run_step
 
 
 class PrebuiltTests(unittest.TestCase):
@@ -37,7 +21,7 @@ class PrebuiltTests(unittest.TestCase):
         self.root.mkdir()
         self.workspace_posix = subprocess.check_output(
             [BASH, "--noprofile", "--norc", "-c", "pwd"],
-            cwd=self.workspace, text=True,
+            cwd=self.workspace, text=True, encoding="utf-8",
         ).strip()
         self.env = {
             **os.environ,
@@ -62,19 +46,7 @@ class PrebuiltTests(unittest.TestCase):
         self.write("api/.azurefunctions/functions.metadata", "[]")
 
     def run_step(self, name, **env):
-        output = self.workspace / "outputs"
-        output.unlink(missing_ok=True)
-        script = self.workspace / "step.sh"
-        script.write_text(step_script(name), encoding="utf-8", newline="\n")
-        result = subprocess.run(
-            [BASH, "--noprofile", "--norc", script.name],
-            cwd=self.workspace, env={**self.env, **env},
-            text=True, capture_output=True,
-        )
-        values = {}
-        if output.exists():
-            values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-        return result, values
+        return run_step(self.workspace, name, {**self.env, **env})
 
     def assert_failure(self, **env):
         result, values = self.run_step("Validate prebuilt paths", **env)
@@ -94,15 +66,21 @@ class PrebuiltTests(unittest.TestCase):
         self.assertEqual(list((self.workspace / first["path"]).iterdir()), [])
 
     def test_artifact_name_cannot_turn_into_an_all_artifacts_download(self):
-        for name in ["", " ", "\t", " deploy", "deploy ", "deploy\nother", "\u00a0", "\ufeff", "\u2000deploy"]:
-            with self.subTest(name=name):
-                result, paths = self.run_step("Create artifact directory", ARTIFACT_NAME=name)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("::error::", result.stdout)
-                self.assertEqual(paths, {})
-        result, paths = self.run_step("Create artifact directory", ARTIFACT_NAME="deploy output")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.workspace / paths["path"]).is_dir())
+        names = ["", " ", "\t", " deploy", "deploy ", "deploy\nother", "\u00a0", "\ufeff", "\u2000deploy",
+                 "deploy\u3000", "\u1680", "\u202fdeploy", "deploy\u205f", "\u2028", "\u200a\u2009"]
+        # The check is bytewise, so a runner with a C/POSIX locale must reject the same names as a UTF-8 one.
+        for locale_name in ["C", "C.UTF-8"]:
+            for name in names:
+                with self.subTest(locale=locale_name, name=name):
+                    result, paths = self.run_step("Create artifact directory", ARTIFACT_NAME=name, LC_ALL=locale_name)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("::error::", result.stdout)
+                    self.assertEqual(paths, {})
+            for name in ["deploy output", "d\u00e9ploy", "swa\u2013deploy"]:
+                with self.subTest(locale=locale_name, accepted=name):
+                    result, paths = self.run_step("Create artifact directory", ARTIFACT_NAME=name, LC_ALL=locale_name)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue((self.workspace / paths["path"]).is_dir())
 
     def test_prebuilt_paths_and_markers_for_production_and_preview(self):
         self.stage()

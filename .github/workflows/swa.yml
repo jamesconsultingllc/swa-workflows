@@ -189,7 +189,7 @@ jobs:
                 exit 1
               fi
               names+=("$key")
-            done < <(tr ',\r' '\n\n' <<<"$PROMOTE_KEYS")
+            done < <(tr ',' '\n' <<<"$PROMOTE_KEYS" | tr '\r' '\n')
             if (( ${#names[@]} == 0 )); then
               echo "::error::promote-settings requires promote-setting-keys: the exact non-secret settings approved for promotion."
               exit 1
